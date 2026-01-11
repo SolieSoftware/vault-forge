@@ -31,15 +31,18 @@ cd doc-to-obsidian
 pip install -r requirements.txt
 ```
 
-### 3. Set API Key
+### 3. Set API Keys
 
-Get your API key from: https://console.anthropic.com/
+Get your API keys from:
+- Anthropic: https://console.anthropic.com/
+- Voyage AI: https://dash.voyageai.com/
 
 ```bash
-# Set as environment variable (recommended)
+# Set as environment variables (recommended)
 export ANTHROPIC_API_KEY='sk-ant-...'
+export VOYAGE_API_KEY='pa-...'
 
-# Or pass it directly when running (see below)
+# Or pass them directly when running (see below)
 ```
 
 ## Usage
@@ -306,27 +309,43 @@ def react_loop(problem, max_iterations=10):
 
 ## How It Works
 
-### LangGraph Workflow
+### LangGraph Workflow with RAG
 
 ```
 ┌─────────────────────┐
-│ 1. Analyze Document │
+│ 1. Chunk Document   │
+│   - Semantic split  │
+│   - 1500 char chunks│
+│   - 200 char overlap│
+└──────────┬──────────┘
+           │
+           ▼
+┌─────────────────────┐
+│ 2. Generate         │
+│    Embeddings       │
+│   - Voyage AI       │
+│   - voyage-3 model  │
+└──────────┬──────────┘
+           │
+           ▼
+┌─────────────────────┐
+│ 3. Analyze Document │
+│   - Sample chunks   │
 │   - Extract concepts│
 │   - Identify topics │
-│   - Determine links │
 └──────────┬──────────┘
            │
            ▼
 ┌─────────────────────┐
-│ 2. Generate Pages   │
+│ 4. Generate Pages   │
+│   - RAG retrieval   │
+│   - Top-15 chunks   │
 │   - Create content  │
-│   - Add structure   │
-│   - Format markdown │
 └──────────┬──────────┘
            │
            ▼
 ┌─────────────────────┐
-│ 3. Write to Vault   │
+│ 5. Write to Vault   │
 │   - Save files      │
 │   - Create folders  │
 │   - Generate index  │
@@ -334,34 +353,44 @@ def react_loop(problem, max_iterations=10):
            │
            ▼
 ┌─────────────────────┐
-│ 4. Enhance Links    │
+│ 6. Enhance Links    │
 │   - Add cross-refs  │
 │   - Verify structure│
 └─────────────────────┘
 ```
 
-### AI Processing
-1. **Claude analyzes** the document to identify main concepts
-2. **Extracts relationships** between concepts
-3. **Generates detailed pages** with proper formatting
-4. **Adds internal links** using `[[Page Name]]` syntax
-5. **Creates index** for easy navigation
+### AI Processing (RAG Architecture)
+1. **Semantic chunking** splits the book into ~1500 character chunks
+2. **Voyage AI** generates embeddings for all chunks (~$0.01 per book)
+3. **Claude samples** chunks across the book to identify main concepts
+4. **For each concept**, retrieves the 15 most relevant chunks using similarity search
+5. **Claude generates** detailed pages from retrieved chunks only
+6. **Adds internal links** using `[[Page Name]]` syntax
+7. **Creates index** for easy navigation
+
+**Why RAG?** This approach handles books of any size by retrieving only relevant sections for each concept, ensuring complete coverage while staying within token limits.
 
 ## Costs
 
-Using Claude 4 Sonnet API:
-- Small documents (< 5,000 words): ~$0.10-0.50
-- Medium documents (5,000-15,000 words): ~$0.50-2.00
-- Large documents (15,000+ words): ~$2.00-5.00
+Using Claude 4 Sonnet API + Voyage AI:
+- **Books (200-400 pages / 50,000-100,000 words)**:
+  - Embeddings (Voyage AI): ~$0.01-0.02 (often free tier)
+  - Claude analysis & generation: ~$2.00-5.00
+  - **Total: ~$2-5 per book**
+- **Shorter documents (< 20,000 words)**:
+  - Embeddings: ~$0.01 (free tier)
+  - Claude: ~$0.50-2.00
+  - **Total: ~$0.50-2.00**
 
-*Actual costs depend on document complexity and number of concepts identified.*
+*Actual costs depend on document length and number of concepts identified. Embedding costs are negligible compared to Claude API usage.*
 
 ## Troubleshooting
 
-### "ANTHROPIC_API_KEY not set"
+### "ANTHROPIC_API_KEY not set" or "VOYAGE_API_KEY not set"
 ```bash
-export ANTHROPIC_API_KEY='your-key-here'
-# Or pass with --api-key flag
+export ANTHROPIC_API_KEY='sk-ant-...'
+export VOYAGE_API_KEY='pa-...'
+# Or pass with --api-key and --voyage-key flags
 ```
 
 ### "Document not found"
@@ -422,13 +451,18 @@ for doc in documents:
 
 ## Roadmap
 
+Completed features:
+- [x] Support for PDF input
+- [x] RAG-based architecture for books
+- [x] Semantic chunking with embeddings
+
 Planned features:
-- [ ] Support for PDF input
 - [ ] Custom templates
 - [ ] Batch processing UI
 - [ ] Graph visualization of concepts
 - [ ] Export to other formats (Notion, Confluence)
 - [ ] Incremental updates to existing vaults
+- [ ] Support for other embedding providers (OpenAI, local models)
 
 ## Contributing
 

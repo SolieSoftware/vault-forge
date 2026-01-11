@@ -3,3 +3,5 @@ langgraph>=0.2.0
 gradio>=4.0.0
 python-dotenv>=1.0.0
 pypdf>=5.0.0
+voyageai>=0.2.0
+numpy>=1.24.0

@@ -11,6 +11,9 @@ from pathlib import Path
 import json
 from datetime import datetime
 from dotenv import load_dotenv
+import voyageai
+import numpy as np
+import re
 
 load_dotenv()
 
@@ -24,80 +27,279 @@ class DocumentState(TypedDict):
     vault_path: str
     status: str
     error: Optional[str]
+    chunks: List[dict]  # List of {text, embedding, index}
+    embeddings: Optional[np.ndarray]  # Matrix of all embeddings
 
 
 class ObsidianAgentWorkflow:
     """LangGraph workflow for document to Obsidian conversion"""
     
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, voyage_api_key: Optional[str] = None):
         self.api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
         if not self.api_key:
             raise ValueError("ANTHROPIC_API_KEY environment variable not set")
-        
+
+        self.voyage_api_key = voyage_api_key or os.getenv("VOYAGE_API_KEY")
+        if not self.voyage_api_key:
+            raise ValueError("VOYAGE_API_KEY environment variable not set")
+
         self.client = anthropic.Anthropic(api_key=self.api_key)
+        self.voyage_client = voyageai.Client(api_key=self.voyage_api_key)
         self.workflow = self._build_workflow()
     
     def _build_workflow(self):
         """Build the LangGraph workflow"""
         workflow = StateGraph(DocumentState)
-        
+
         # Add nodes
+        workflow.add_node("chunk_document", self.chunk_document)
+        workflow.add_node("embed_chunks", self.embed_chunks)
         workflow.add_node("analyze_document", self.analyze_document)
         workflow.add_node("create_pages", self.create_pages)
         workflow.add_node("write_to_vault", self.write_to_vault)
         workflow.add_node("enhance_links", self.enhance_links)
-        
+
         # Define edges
-        workflow.set_entry_point("analyze_document")
+        workflow.set_entry_point("chunk_document")
+        workflow.add_edge("chunk_document", "embed_chunks")
+        workflow.add_edge("embed_chunks", "analyze_document")
         workflow.add_edge("analyze_document", "create_pages")
         workflow.add_edge("create_pages", "write_to_vault")
         workflow.add_edge("write_to_vault", "enhance_links")
         workflow.add_edge("enhance_links", END)
-        
+
         return workflow.compile()
-    
-    def analyze_document(self, state: DocumentState) -> DocumentState:
-        """Step 1: Analyze document and extract main concepts"""
-        print("\n🧠 Analyzing document structure...")
-        
+
+    def chunk_document(self, state: DocumentState) -> DocumentState:
+        """Step 1: Chunk the document into semantic pieces"""
+        print("\n📚 Chunking document into semantic pieces...")
+
         try:
+            content = state['original_content']
+            chunks = self._semantic_chunk(content, chunk_size=1500, overlap=200)
+
+            print(f"✓ Created {len(chunks)} chunks")
+            print(f"  Average chunk size: {sum(len(c) for c in chunks) // len(chunks)} characters")
+
+            return {
+                **state,
+                "chunks": [{"text": chunk, "index": i} for i, chunk in enumerate(chunks)],
+                "status": "chunked"
+            }
+
+        except Exception as e:
+            print(f"❌ Error during chunking: {e}")
+            return {
+                **state,
+                "chunks": [],
+                "status": "error",
+                "error": str(e)
+            }
+
+    def _semantic_chunk(self, text: str, chunk_size: int = 1500, overlap: int = 200) -> List[str]:
+        """
+        Chunk text semantically by paragraphs/sentences while respecting size limits
+
+        Args:
+            text: Input text to chunk
+            chunk_size: Target chunk size in characters
+            overlap: Number of characters to overlap between chunks
+
+        Returns:
+            List of text chunks
+        """
+        # Split by double newlines (paragraphs) first
+        paragraphs = re.split(r'\n\s*\n', text)
+
+        chunks = []
+        current_chunk = []
+        current_size = 0
+
+        for para in paragraphs:
+            para = para.strip()
+            if not para:
+                continue
+
+            para_size = len(para)
+
+            # If single paragraph exceeds chunk_size, split by sentences
+            if para_size > chunk_size * 1.5:
+                sentences = re.split(r'(?<=[.!?])\s+', para)
+                for sentence in sentences:
+                    sentence = sentence.strip()
+                    if not sentence:
+                        continue
+
+                    if current_size + len(sentence) > chunk_size and current_chunk:
+                        # Save current chunk
+                        chunks.append(' '.join(current_chunk))
+                        # Keep overlap from end
+                        overlap_text = ' '.join(current_chunk)[-overlap:] if overlap > 0 else ''
+                        current_chunk = [overlap_text, sentence] if overlap_text else [sentence]
+                        current_size = len(' '.join(current_chunk))
+                    else:
+                        current_chunk.append(sentence)
+                        current_size += len(sentence) + 1
+
+            # Regular paragraph fits
+            elif current_size + para_size > chunk_size and current_chunk:
+                # Save current chunk
+                chunks.append(' '.join(current_chunk))
+                # Keep overlap from end
+                overlap_text = ' '.join(current_chunk)[-overlap:] if overlap > 0 else ''
+                current_chunk = [overlap_text, para] if overlap_text else [para]
+                current_size = len(' '.join(current_chunk))
+            else:
+                current_chunk.append(para)
+                current_size += para_size + 1
+
+        # Add remaining chunk
+        if current_chunk:
+            chunks.append(' '.join(current_chunk))
+
+        return chunks
+
+    def embed_chunks(self, state: DocumentState) -> DocumentState:
+        """Step 2: Generate embeddings for all chunks using Voyage AI"""
+        print("\n🔢 Generating embeddings with Voyage AI voyage-3...")
+
+        if state.get('error'):
+            return state
+
+        try:
+            chunks = state['chunks']
+            chunk_texts = [chunk['text'] for chunk in chunks]
+
+            # Generate embeddings in batches (Voyage AI supports batch)
+            print(f"  Embedding {len(chunk_texts)} chunks...")
+            result = self.voyage_client.embed(
+                chunk_texts,
+                model="voyage-3",
+                input_type="document"
+            )
+
+            embeddings = np.array(result.embeddings)
+
+            # Add embeddings to chunks
+            for i, chunk in enumerate(chunks):
+                chunk['embedding'] = embeddings[i]
+
+            print(f"✓ Generated {len(embeddings)} embeddings")
+            print(f"  Embedding dimension: {embeddings.shape[1]}")
+
+            return {
+                **state,
+                "chunks": chunks,
+                "embeddings": embeddings,
+                "status": "embedded"
+            }
+
+        except Exception as e:
+            print(f"❌ Error during embedding: {e}")
+            return {
+                **state,
+                "status": "error",
+                "error": str(e)
+            }
+
+    def _retrieve_relevant_chunks(self, query: str, state: DocumentState, top_k: int = 15) -> List[dict]:
+        """
+        Retrieve most relevant chunks for a query using cosine similarity
+
+        Args:
+            query: Query text (e.g., concept description)
+            state: Current state with chunks and embeddings
+            top_k: Number of top chunks to retrieve
+
+        Returns:
+            List of most relevant chunks
+        """
+        # Generate embedding for query
+        result = self.voyage_client.embed(
+            [query],
+            model="voyage-3",
+            input_type="query"
+        )
+        query_embedding = np.array(result.embeddings[0])
+
+        # Calculate cosine similarity with all chunks
+        chunk_embeddings = state['embeddings']
+        similarities = np.dot(chunk_embeddings, query_embedding) / (
+            np.linalg.norm(chunk_embeddings, axis=1) * np.linalg.norm(query_embedding)
+        )
+
+        # Get top-k indices
+        top_indices = np.argsort(similarities)[-top_k:][::-1]
+
+        # Return chunks with similarity scores
+        relevant_chunks = []
+        for idx in top_indices:
+            chunk = state['chunks'][idx].copy()
+            chunk['similarity'] = float(similarities[idx])
+            relevant_chunks.append(chunk)
+
+        return relevant_chunks
+
+    def analyze_document(self, state: DocumentState) -> DocumentState:
+        """Step 3: Analyze document chunks and extract main concepts"""
+        print("\n🧠 Analyzing document structure from chunks...")
+
+        if state.get('error'):
+            return state
+
+        try:
+            # Sample representative chunks from across the document
+            chunks = state['chunks']
+            num_chunks = len(chunks)
+
+            # Take every Nth chunk to get representative sample across whole book
+            sample_size = min(30, num_chunks)  # Sample up to 30 chunks
+            sample_indices = np.linspace(0, num_chunks - 1, sample_size, dtype=int)
+            sampled_chunks = [chunks[i]['text'] for i in sample_indices]
+
+            # Combine sampled chunks for overview
+            sampled_content = '\n\n---\n\n'.join(sampled_chunks)
+
             response = self.client.messages.create(
                 model="claude-sonnet-4-20250514",
-                max_tokens=8000,
+                max_tokens=16000,
                 messages=[{
                     "role": "user",
                     "content": f"""
-Analyze this document and identify all main concepts, patterns, topics, or sections that should become separate Obsidian pages.
+Analyze this document comprehensively and identify all main concepts, patterns, topics, or sections that should become separate Obsidian pages.
 
 Document Title: {state['document_title']}
 
-Document Content:
-{state['original_content'][:15000]}  # Limit for analysis
+Note: Below are representative samples from throughout the document (total: {num_chunks} sections).
+
+Document Content Samples:
+{sampled_content}
 
 For each concept, extract:
 1. Title (clear, concise name for the page)
-2. Brief description (1-2 sentences)
+2. Brief description (2-3 sentences)
 3. Related concepts (titles of other concepts that should be linked)
-4. Category/folder (e.g., "Patterns", "Examples", "Tools", "Concepts")
-5. Tags (relevant keywords)
+4. Category/folder (e.g., "Patterns", "Examples", "Tools", "Concepts", "Chapters")
+5. Tags (relevant keywords, 3-5 tags)
+6. Key points (3-5 main points to cover)
 
 Return as JSON array:
 [
   {{
     "title": "Concept Name",
-    "description": "Brief description",
+    "description": "Detailed description",
     "related": ["Related Concept 1", "Related Concept 2"],
     "folder": "Category",
-    "tags": ["tag1", "tag2", "tag3"]
+    "tags": ["tag1", "tag2", "tag3"],
+    "key_points": ["point1", "point2", "point3"]
   }},
   ...
 ]
 
-Aim for 5-20 concepts depending on document length. Each concept should be substantial enough to warrant its own page.
+This is a book, so aim for 15-40 concepts depending on the content richness. Be thorough and identify all meaningful topics, themes, and concepts throughout the document.
                     """
                 }]
             )
-            
             # Parse response
             concepts_text = response.content[0].text
             
@@ -141,10 +343,10 @@ Aim for 5-20 concepts depending on document length. Each concept should be subst
         
         for i, concept in enumerate(state['concepts'], 1):
             print(f"  [{i}/{len(state['concepts'])}] Creating: {concept['title']}")
-            
+
             try:
                 page_content = self._generate_single_page(
-                    state['original_content'],
+                    state,
                     state['document_title'],
                     concept,
                     state['concepts']
@@ -170,13 +372,23 @@ Aim for 5-20 concepts depending on document length. Each concept should be subst
             "status": "pages_created"
         }
     
-    def _generate_single_page(self, original_content: str, doc_title: str, 
+    def _generate_single_page(self, state: DocumentState, doc_title: str,
                              concept: dict, all_concepts: List[dict]) -> str:
-        """Generate a single Obsidian page with full content"""
-        
+        """Generate a single Obsidian page with full content using RAG retrieval"""
+
         # Get related concept titles for linking
         related_titles = [c['title'] for c in all_concepts]
-        
+
+        # Retrieve relevant chunks for this concept
+        query = f"{concept['title']}: {concept['description']}"
+        relevant_chunks = self._retrieve_relevant_chunks(query, state, top_k=15)
+
+        # Combine retrieved chunks
+        retrieved_content = '\n\n---\n\n'.join([
+            f"[Chunk {chunk['index']} - Similarity: {chunk['similarity']:.3f}]\n{chunk['text']}"
+            for chunk in relevant_chunks
+        ])
+
         response = self.client.messages.create(
             model="claude-sonnet-4-20250514",
             max_tokens=8000,
@@ -190,8 +402,8 @@ Context:
 - Description: {concept['description']}
 - Related concepts that exist as pages: {related_titles}
 
-Original document content (extract relevant information from here):
-{original_content[:20000]}
+Relevant content from the document (retrieved using semantic search):
+{retrieved_content}
 
 Create a detailed, well-structured page with:
 
@@ -438,7 +650,9 @@ Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M')}
             "pages": [],
             "vault_path": vault_path,
             "status": "initialized",
-            "error": None
+            "error": None,
+            "chunks": [],
+            "embeddings": None
         }
         
         # Run workflow
